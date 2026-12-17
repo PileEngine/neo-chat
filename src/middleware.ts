@@ -18,186 +18,163 @@ import {
 import { isPublicShareRead, SHARE_RESPONSE_HEADERS } from "./lib/sharing/types";
 
 const ACCESS_VERIFY_PATH = "/api/access/verify";
-
-// ==================== CUSTOM GUARD START ====================
-const DEFAULT_LOCKED_MODEL = "gemini-4-hydrogen";
 const BASIC_AUTH_COOKIE = "neo_basic_ok";
-const BASIC_AUTH_TTL_SECONDS = 60 * 60 * 24 * 3; // 3 天，按需可改长
+const BASIC_AUTH_COOKIE_MAX_AGE = 60 * 60 * 24 * 3; // 3 days
+const BASIC_AUTH_REALM = 'Basic realm="Neo Chat", charset="UTF-8"';
+const encoder = new TextEncoder();
 
-function getLockedModel(): string {
-  return (process.env.LOCKED_MODEL || DEFAULT_LOCKED_MODEL).trim();
+/**
+ * 无需 Basic Auth 且不应被 pageResponse 覆盖 CSP 的静态/沙盒路径：
+ * - /intelligent-ui/sandbox：无 allow-same-origin 的隔离 iframe，浏览器不发送 SameSite Cookie，且自带独立 CSP
+ * - /manifest.webmanifest：浏览器默认 credentials: "omit"
+ * - /sw.js、/sw-runtime.js、/offline.html、/heic-to.min.js、/data/skills/* 等公开静态资源
+ *
+ * 注：若未来启用 Redis 公开分享，可按需放行 /share/ 与 isPublicShareRead。
+ */
+function isBypassPath(pathname: string): boolean {
+  return (
+    pathname === "/intelligent-ui/sandbox" ||
+    pathname === "/intelligent-ui/sandbox/" ||
+    pathname === "/manifest.webmanifest" ||
+    pathname === "/sw.js" ||
+    pathname === "/sw-runtime.js" ||
+    pathname === "/offline.html" ||
+    pathname === "/heic-to.min.js" ||
+    pathname === "/robots.txt" ||
+    pathname === "/sitemap.xml" ||
+    pathname === "/favicon.ico" ||
+    pathname.startsWith("/data/skills/")
+  );
 }
 
-async function sha256Equal(a: string, b: string): Promise<boolean> {
-  const enc = new TextEncoder();
-  const [ha, hb] = await Promise.all([
-    crypto.subtle.digest("SHA-256", enc.encode(a)),
-    crypto.subtle.digest("SHA-256", enc.encode(b)),
-  ]);
-  const ba = new Uint8Array(ha);
-  const bb = new Uint8Array(hb);
+async function sha256Bytes(value: string): Promise<Uint8Array> {
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
+  return new Uint8Array(digest);
+}
+
+async function timingSafeEqual(a: string, b: string): Promise<boolean> {
+  const [hashA, hashB] = await Promise.all([sha256Bytes(a), sha256Bytes(b)]);
   let diff = 0;
-  for (let i = 0; i < ba.length; i++) diff |= ba[i] ^ bb[i];
+  for (let i = 0; i < hashA.length; i++) {
+    diff |= hashA[i] ^ hashB[i];
+  }
   return diff === 0;
 }
 
-async function getBasicHmacKey(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
+async function signBasicCookie(
+  secret: string,
+  expiresAtSec: number,
+): Promise<string> {
+  const key = await crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(secret),
+    encoder.encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
-    ["sign", "verify"],
+    ["sign"],
   );
-}
-
-async function signBasicCookie(expMs: number, secret: string): Promise<string> {
-  const key = await getBasicHmacKey(secret);
-  const payload = String(expMs);
   const sig = await crypto.subtle.sign(
     "HMAC",
     key,
-    new TextEncoder().encode(payload),
+    encoder.encode(`${BASIC_AUTH_COOKIE}:${expiresAtSec}`),
   );
-  const sigHex = Array.from(new Uint8Array(sig))
+  return Array.from(new Uint8Array(sig))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
-  return `${payload}.${sigHex}`;
 }
 
-async function verifyBasicCookie(
-  token: string | undefined,
+async function createBasicCookieValue(secret: string): Promise<string> {
+  const expiresAtSec =
+    Math.floor(Date.now() / 1000) + BASIC_AUTH_COOKIE_MAX_AGE;
+  const sig = await signBasicCookie(secret, expiresAtSec);
+  return `${expiresAtSec}.${sig}`;
+}
+
+async function isValidBasicCookie(
+  cookieValue: string | undefined,
   secret: string,
 ): Promise<boolean> {
-  if (!token) return false;
-  const [payload, sigHex] = token.split(".");
-  if (!payload || !sigHex || sigHex.length % 2 !== 0) return false;
+  if (!cookieValue) return false;
+  const dotIndex = cookieValue.indexOf(".");
+  if (dotIndex <= 0) return false;
 
-  const expMs = Number(payload);
-  if (!Number.isFinite(expMs) || Date.now() > expMs) return false;
+  const expiresAtSec = Number(cookieValue.slice(0, dotIndex));
+  const providedSig = cookieValue.slice(dotIndex + 1);
+  if (!Number.isFinite(expiresAtSec) || !providedSig) return false;
+  if (expiresAtSec <= Math.floor(Date.now() / 1000)) return false;
 
-  const pairs = sigHex.match(/.{1,2}/g);
-  if (!pairs) return false;
-  const sigBytes = new Uint8Array(pairs.map((h) => parseInt(h, 16)));
-  const key = await getBasicHmacKey(secret);
-  return crypto.subtle.verify(
-    "HMAC",
-    key,
-    sigBytes,
-    new TextEncoder().encode(payload),
-  );
+  const expectedSig = await signBasicCookie(secret, expiresAtSec);
+  return timingSafeEqual(providedSig, expectedSig);
 }
 
-async function verifyBasicAuth(
-  request: NextRequest,
-): Promise<
-  | { ok: true; shouldSetCookie: boolean; secret: string }
-  | { ok: false; response: NextResponse }
-> {
+function decodeBasicCredentials(
+  authHeader: string,
+): { user: string; pass: string } | null {
+  if (!authHeader.startsWith("Basic ")) return null;
+  try {
+    const encoded = authHeader.slice(6).trim();
+    const binary = atob(encoded);
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    const decoded = new TextDecoder().decode(bytes);
+    const sep = decoded.indexOf(":");
+    if (sep < 0) return null;
+    return {
+      user: decoded.slice(0, sep),
+      pass: decoded.slice(sep + 1),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function checkBasicAuth(request: NextRequest): Promise<{
+  ok: boolean;
+  cookieValue?: string;
+}> {
   const expectedUser = process.env.BASIC_AUTH_USER?.trim();
-  const expectedPass = process.env.BASIC_AUTH_PASS?.trim();
+  const expectedPass = process.env.BASIC_AUTH_PASS;
   if (!expectedUser || !expectedPass) {
-    return { ok: true, shouldSetCookie: false, secret: "" };
+    return { ok: true };
   }
 
   const secret = `${expectedUser}:${expectedPass}`;
-
-  // 1. 优先校验通行 Cookie（所有同源 fetch/API 必带，不再重复弹窗）
-  const cookieToken = request.cookies.get(BASIC_AUTH_COOKIE)?.value;
-  if (await verifyBasicCookie(cookieToken, secret)) {
-    return { ok: true, shouldSetCookie: false, secret };
+  const existingCookie = request.cookies.get(BASIC_AUTH_COOKIE)?.value;
+  if (await isValidBasicCookie(existingCookie, secret)) {
+    return { ok: true };
   }
 
-  const challenge = () => ({
-    ok: false as const,
-    response: new NextResponse("Authentication required", {
-      status: 401,
-      headers: {
-        "WWW-Authenticate": 'Basic realm="Neo Chat", charset="UTF-8"',
-        "Cache-Control": "no-store",
-      },
-    }),
-  });
-
-  // 2. 无 Cookie 时走原生 Basic Auth
-  const header = request.headers.get("authorization");
-  if (!header?.startsWith("Basic ")) return challenge();
-
-  let decoded = "";
-  try {
-    decoded = atob(header.slice(6).trim());
-  } catch {
-    return challenge();
+  const authHeader = request.headers.get("authorization");
+  if (!authHeader) {
+    return { ok: false };
   }
 
-  const sep = decoded.indexOf(":");
-  if (sep === -1) return challenge();
+  const creds = decodeBasicCredentials(authHeader);
+  if (!creds) {
+    return { ok: false };
+  }
 
-  const user = decoded.slice(0, sep);
-  const pass = decoded.slice(sep + 1);
   const [userOk, passOk] = await Promise.all([
-    sha256Equal(user, expectedUser),
-    sha256Equal(pass, expectedPass),
+    timingSafeEqual(creds.user, expectedUser),
+    timingSafeEqual(creds.pass, expectedPass),
   ]);
-
-  if (!userOk || !passOk) return challenge();
-  return { ok: true, shouldSetCookie: true, secret };
-}
-
-async function enforceLockedModel(
-  request: NextRequest,
-): Promise<NextResponse | null> {
-  const lockedModel = getLockedModel();
-  const { pathname } = request.nextUrl;
-
-  if (pathname === "/api/providers/models" && request.method === "POST") {
-    return NextResponse.json({ models: [lockedModel] });
+  if (!userOk || !passOk) {
+    return { ok: false };
   }
 
-  if (
-    request.method === "POST" &&
-    (pathname === "/api/chat" || pathname.startsWith("/api/chat/"))
-  ) {
-    let payload: Record<string, unknown> | null = null;
-    try {
-      const cloned = request.clone();
-      const ct = request.headers.get("content-type")?.toLowerCase() || "";
-      if (ct.startsWith("multipart/form-data")) {
-        const form = await cloned.formData();
-        const raw = form.get("payload");
-        if (typeof raw === "string") payload = JSON.parse(raw);
-      } else {
-        payload = await cloned.json();
-      }
-    } catch {
-      return null;
-    }
-
-    if (payload && typeof payload === "object") {
-      const rawModel =
-        typeof payload.modelName === "string"
-          ? payload.modelName.trim().replace(/^models\//, "")
-          : "";
-      const provider = payload.provider as Record<string, unknown> | undefined;
-      const providerType =
-        typeof provider?.type === "string"
-          ? provider.type.trim().toLowerCase()
-          : "";
-
-      if (
-        (rawModel && rawModel !== lockedModel) ||
-        (providerType && providerType !== "google")
-      ) {
-        return jsonError(403, {
-          error: `Only Google model "${lockedModel}" is allowed on this deployment.`,
-        });
-      }
-    }
-  }
-
-  return null;
+  return {
+    ok: true,
+    cookieValue: await createBasicCookieValue(secret),
+  };
 }
-// ===================== CUSTOM GUARD END =====================
+
+function unauthorizedBasicResponse(): NextResponse {
+  return new NextResponse("Authentication required", {
+    status: 401,
+    headers: {
+      "WWW-Authenticate": BASIC_AUTH_REALM,
+      "Cache-Control": "no-store",
+    },
+  });
+}
 
 function pageResponse(request: NextRequest): NextResponse {
   const requestHeaders = new Headers(request.headers);
@@ -227,83 +204,132 @@ function jsonError(
   return response;
 }
 
-async function handleAfterBasicAuth(
+async function enforceLockedModel(
+  request: NextRequest,
+): Promise<NextResponse | null> {
+  const lockedModel = process.env.LOCKED_MODEL?.trim();
+  if (!lockedModel || request.method !== "POST") {
+    return null;
+  }
+
+  const { pathname } = request.nextUrl;
+
+  if (pathname === "/api/providers/models") {
+    return NextResponse.json({ models: [lockedModel] });
+  }
+
+  if (pathname === "/api/chat" || pathname.startsWith("/api/chat/")) {
+    try {
+      const contentType = request.headers.get("content-type") ?? "";
+      let body: Record<string, unknown> | null = null;
+
+      if (contentType.includes("multipart/form-data")) {
+        const formData = await request.clone().formData();
+        const rawPayload = formData.get("payload");
+        if (typeof rawPayload === "string") {
+          body = JSON.parse(rawPayload) as Record<string, unknown>;
+        }
+      } else if (contentType.includes("application/json")) {
+        body = (await request.clone().json()) as Record<string, unknown>;
+      }
+
+      if (
+        body &&
+        typeof body.modelName === "string" &&
+        body.modelName.trim() !== lockedModel
+      ) {
+        return jsonError(403, {
+          error: `Only model "${lockedModel}" is allowed on this deployment`,
+          code: "MODEL_NOT_ALLOWED",
+        });
+      }
+    } catch {
+      // Malformed bodies are handled by downstream route Zod validation.
+    }
+  }
+
+  return null;
+}
+
+async function handleAuthenticatedRequest(
   request: NextRequest,
 ): Promise<NextResponse> {
-  if (request.nextUrl.pathname.startsWith("/share/")) {
+  const { pathname } = request.nextUrl;
+
+  if (pathname.startsWith("/share/")) {
     const response = pageResponse(request);
     for (const [name, value] of Object.entries(SHARE_RESPONSE_HEADERS)) {
       response.headers.set(name, value);
     }
     return response;
   }
-  if (
-    request.nextUrl.pathname === "/intelligent-ui/sandbox" ||
-    request.nextUrl.pathname === "/intelligent-ui/sandbox/"
-  ) {
-    return NextResponse.next();
-  }
-  if (!request.nextUrl.pathname.startsWith("/api/")) {
+
+  if (!pathname.startsWith("/api/")) {
     return pageResponse(request);
   }
+
   const guardResponse = await applyRequestGuards(request);
   if (guardResponse) return guardResponse;
 
-  if (
-    request.method === "GET" &&
-    request.nextUrl.pathname === REQUEST_PROOF_SESSION_PATH
-  ) {
+  // Issue and verify ephemeral proof cookies in the same runtime. Middleware
+  // and App Router handlers need not share a global scope, even on one server.
+  if (request.method === "GET" && pathname === REQUEST_PROOF_SESSION_PATH) {
     return createRequestProofSessionResponse();
   }
 
-  if (isAccessPasswordEnabled()) {
-    if (
-      !isPublicShareRead(request.nextUrl.pathname, request.method) &&
-      request.nextUrl.pathname !== ACCESS_VERIFY_PATH &&
-      request.nextUrl.pathname !== REQUEST_PROOF_SESSION_PATH
-    ) {
-      const sessionCookie = request.cookies.get(ACCESS_SESSION_COOKIE)?.value;
-      if (!(await isValidAccessSessionCookie(sessionCookie))) {
-        const attemptState = await getAccessAttemptState(
-          request.cookies.get(ACCESS_ATTEMPTS_COOKIE)?.value,
-        );
-        if (isAccessLocked(attemptState)) {
-          return jsonError(423, {
-            error: "Access is temporarily locked",
-            code: ACCESS_ERROR_CODES.locked,
-            lockedUntil: attemptState.lockedUntil,
-          });
-        }
-
-        return jsonError(401, {
-          error: "Access password is required",
-          code: ACCESS_ERROR_CODES.required,
-        });
-      }
-    }
+  if (!isAccessPasswordEnabled()) {
+    return (await enforceLockedModel(request)) ?? NextResponse.next();
   }
 
-  const modelLockResponse = await enforceLockedModel(request);
-  if (modelLockResponse) return modelLockResponse;
+  if (isPublicShareRead(pathname, request.method)) {
+    return NextResponse.next();
+  }
 
-  return NextResponse.next();
+  if (pathname === ACCESS_VERIFY_PATH || pathname === REQUEST_PROOF_SESSION_PATH) {
+    return NextResponse.next();
+  }
+
+  const sessionCookie = request.cookies.get(ACCESS_SESSION_COOKIE)?.value;
+  if (await isValidAccessSessionCookie(sessionCookie)) {
+    return (await enforceLockedModel(request)) ?? NextResponse.next();
+  }
+
+  const attemptState = await getAccessAttemptState(
+    request.cookies.get(ACCESS_ATTEMPTS_COOKIE)?.value,
+  );
+  if (isAccessLocked(attemptState)) {
+    return jsonError(423, {
+      error: "Access is temporarily locked",
+      code: ACCESS_ERROR_CODES.locked,
+      lockedUntil: attemptState.lockedUntil,
+    });
+  }
+
+  return jsonError(401, {
+    error: "Access password is required",
+    code: ACCESS_ERROR_CODES.required,
+  });
 }
 
 export async function middleware(request: NextRequest) {
-  const auth = await verifyBasicAuth(request);
-  if (!auth.ok) return auth.response;
+  if (isBypassPath(request.nextUrl.pathname)) {
+    return NextResponse.next();
+  }
 
-  const response = await handleAfterBasicAuth(request);
+  const basicAuth = await checkBasicAuth(request);
+  if (!basicAuth.ok) {
+    return unauthorizedBasicResponse();
+  }
 
-  if (auth.shouldSetCookie && auth.secret) {
-    const expMs = Date.now() + BASIC_AUTH_TTL_SECONDS * 1000;
-    const token = await signBasicCookie(expMs, auth.secret);
-    response.cookies.set(BASIC_AUTH_COOKIE, token, {
+  const response = await handleAuthenticatedRequest(request);
+
+  if (basicAuth.cookieValue) {
+    response.cookies.set(BASIC_AUTH_COOKIE, basicAuth.cookieValue, {
       httpOnly: true,
-      secure: request.nextUrl.protocol === "https:",
       sameSite: "lax",
+      secure: request.nextUrl.protocol === "https:",
       path: "/",
-      maxAge: BASIC_AUTH_TTL_SECONDS,
+      maxAge: BASIC_AUTH_COOKIE_MAX_AGE,
     });
   }
 
@@ -312,6 +338,6 @@ export async function middleware(request: NextRequest) {
 
 export const config = {
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|manifest.webmanifest|sw.js|icons/).*)",
+    "/((?!_next/static|_next/image|intelligent-ui/sandbox|data/skills/|favicon\\.ico|robots\\.txt|sitemap\\.xml|manifest\\.webmanifest|sw\\.js|sw-runtime\\.js|offline\\.html|heic-to\\.min\\.js|.*\\.(?:png|jpg|jpeg|gif|webp|svg|ico|woff2?|ttf|eot)$).*)",
   ],
 };
