@@ -108,7 +108,7 @@ export const DEFAULT_RAG_CONFIG = {
  * 搜索配置默认值
  */
 export const DEFAULT_SEARCH_CONFIG = {
-  provider: "firecrawl" as const,
+  provider: "google" as const,
   resultsLimit: 5,
 } as const;
 
