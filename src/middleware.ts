@@ -237,6 +237,12 @@ async function handleAfterBasicAuth(
     }
     return response;
   }
+  if (
+    request.nextUrl.pathname === "/intelligent-ui/sandbox" ||
+    request.nextUrl.pathname === "/intelligent-ui/sandbox/"
+  ) {
+    return NextResponse.next();
+  }
   if (!request.nextUrl.pathname.startsWith("/api/")) {
     return pageResponse(request);
   }
