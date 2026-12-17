@@ -235,6 +235,15 @@ export async function streamGeminiResponse(options: GeminiStreamOptions) {
   }
 
   requestParams.config = config;
+  console.log("[DEBUG-GEMINI-REQ]", JSON.stringify({
+    model: requestParams.model,
+    enableGoogleSearch,
+    tools: config.tools,
+    thinkingConfig: config.thinkingConfig,
+    systemInstructionPreview: typeof config.systemInstruction === "string"
+      ? config.systemInstruction.slice(0, 120)
+      : typeof config.systemInstruction,
+  }));
 
   // 调用流式 API
   const stream = await client.models.generateContentStream(requestParams);
@@ -310,6 +319,9 @@ export async function streamGeminiResponse(options: GeminiStreamOptions) {
             });
           }
         }
+      }
+      if (candidate.groundingMetadata) {
+        console.log("[DEBUG-GEMINI-GROUNDING]", JSON.stringify(candidate.groundingMetadata).slice(0, 400));
       }
 
       const sources = extractGeminiGroundingSources(
