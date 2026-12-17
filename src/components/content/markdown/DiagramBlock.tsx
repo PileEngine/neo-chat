@@ -283,6 +283,7 @@ const MermaidDiagram = ({
                 securityLevel: "strict" as const,
                 suppressErrorRendering: true,
                 theme: "base" as const,
+                htmlLabels: false,
                 flowchart: { htmlLabels: false },
                 sequence: { useMaxWidth: true },
                 themeVariables: buildMermaidThemeVariables(theme, enhanced),
