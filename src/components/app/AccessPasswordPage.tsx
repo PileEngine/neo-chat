@@ -41,8 +41,15 @@ export default function AccessPasswordPage({
 }) {
   const t = useTranslations("AccessPassword");
   const router = useRouter();
-   const [password, setPassword] = useState("");
+  const [password, setPassword] = useState("");
   const passwordInputRef = useRef<HTMLInputElement>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [errorKey, setErrorKey] = useState<string | null>(null);
+  const [remainingAttempts, setRemainingAttempts] = useState<
+    number | undefined
+  >();
+  const [lockedUntil, setLockedUntil] = useState(initialLockedUntil);
+  const [now, setNow] = useState(Date.now());
 
   useEffect(() => {
     const syncDomValue = () => {
@@ -55,6 +62,9 @@ export default function AccessPasswordPage({
     const timer = window.setTimeout(syncDomValue, 300);
     return () => window.clearTimeout(timer);
   }, []);
+
+  useEffect(() => {
+    if (!lockedUntil || lockedUntil <= Date.now()) return;
 
     const interval = window.setInterval(() => {
       const nextNow = Date.now();
@@ -79,7 +89,12 @@ export default function AccessPasswordPage({
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!trimmedPassword || isSubmitting || isLocked) return;
+    const submittedPassword = (
+      password ||
+      passwordInputRef.current?.value ||
+      ""
+    ).trim();
+    if (!submittedPassword || isSubmitting || isLocked) return;
 
     setIsSubmitting(true);
     setErrorKey(null);
@@ -89,7 +104,7 @@ export default function AccessPasswordPage({
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password: trimmedPassword }),
+        body: JSON.stringify({ password: submittedPassword }),
       });
       const data = (await response
         .json()
